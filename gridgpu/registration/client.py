@@ -114,6 +114,30 @@ class DeviceClient:
         self.save()
         return {"deviceId": value["deviceId"], "status": value["status"]}
 
+    def claim_job(self):
+        credential = self.state.get("credential")
+        if not credential:
+            return None
+        value = self.call(f"/devices/{self.state['deviceId']}/jobs/claim", credential=credential)
+        return value or None
+
+    def report_job(self, job_id, result):
+        credential = self.state["credential"]
+        return self.call(f"/devices/{self.state['deviceId']}/jobs/{job_id}/report",
+                         data={"stdout": result["stdout"], "stderr": result["stderr"],
+                               "exitCode": result["exitCode"], "gpuCheck": result["gpuCheck"]},
+                         credential=credential)
+
+    def run_pending_job(self):
+        job = self.claim_job()
+        if not job:
+            return False
+        from gridgpu.jobs.runner import run_job
+        result = run_job(job["image"], job["command"], job.get("gpuIndex"),
+                         inputs=job.get("inputs"))
+        self.report_job(job["jobId"], result)
+        return True
+
     def register(self, token):
         if self.state.get("registrationStatus") or self.state.get("credential"):
             return {"deviceId": self.state["deviceId"],
@@ -203,6 +227,16 @@ class DeviceClient:
                     raise RegistrationError("Invalid heartbeat interval from backend")
                 failures = 0
                 print(f"Heartbeat accepted at {value['lastSeenAt']}")
+                waiting = value.get("jobsWaiting", 0)
+                if type(waiting) is int and waiting > 0:
+                    try:
+                        if self.run_pending_job():
+                            print("Ran a job and reported its result.")
+                            # Work is waiting; loop back immediately (no sleep)
+                            # to drain the queue as fast as this GPU allows.
+                            continue
+                    except RegistrationError as error:
+                        print(f"Job handling failed: {error}")
             except RegistrationError as error:
                 if once or error.status in (401, 403) or not self.state.get("credential"):
                     raise

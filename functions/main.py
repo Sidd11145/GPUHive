@@ -27,6 +27,10 @@ def application():
         approval_poll_interval_seconds=int(os.getenv("APPROVAL_POLL_INTERVAL_SECONDS", "30")),
         heartbeat_interval_seconds=int(os.getenv("HEARTBEAT_INTERVAL_SECONDS", "300")),
         offline_after_seconds=int(os.getenv("OFFLINE_AFTER_SECONDS", "900")),
+        job_lease_seconds=int(os.getenv("JOB_LEASE_SECONDS", "1800")),
+        job_max_attempts=int(os.getenv("JOB_MAX_ATTEMPTS", "3")),
+        allowed_images=frozenset(
+            image.strip() for image in os.getenv("ALLOWED_IMAGES", "").split(",") if image.strip()),
         tier_a_mib=int(os.getenv("TIER_A_MIB", "4096")),
         tier_b_mib=int(os.getenv("TIER_B_MIB", "8192")),
         tier_c_mib=int(os.getenv("TIER_C_MIB", "12288")),

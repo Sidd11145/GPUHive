@@ -85,6 +85,58 @@ def create_app(service, admin_secret):
         return response(service.request(data["email"], data["name"],
                                         data["availability"], data["location"]), 202)
 
+    @app.post("/users/enroll")
+    def enroll_user():
+        data = body(["email", "name"])
+        return response(service.enroll_user(data["email"], data["name"]), 201)
+
+    @app.post("/jobs")
+    def submit_user_job():
+        parts = bearer().split(":", 1)
+        if len(parts) != 2:
+            raise ApiError(401, "Use Authorization: Bearer <userId>:<credential>")
+        user_id, credential = parts
+        data = body(["image", "command", "gpuIndex", "tier", "dependsOn"])
+        return response(service.submit_job_as_user(
+            user_id, credential, data["image"], data["command"],
+            data["gpuIndex"], data["tier"], data["dependsOn"]), 201)
+
+    @app.get("/jobs/<job_id>")
+    def user_job_status(job_id):
+        parts = bearer().split(":", 1)
+        if len(parts) != 2:
+            raise ApiError(401, "Use Authorization: Bearer <userId>:<credential>")
+        return response(service.user_job_status(parts[0], parts[1], job_id))
+
+    @app.post("/jobs/<job_id>/cancel")
+    def user_cancel_job(job_id):
+        parts = bearer().split(":", 1)
+        if len(parts) != 2:
+            raise ApiError(401, "Use Authorization: Bearer <userId>:<credential>")
+        return response(service.user_cancel_job(parts[0], parts[1], job_id))
+
+    @app.post("/admin/jobs")
+    def submit_job():
+        data = body(["image", "command", "gpuIndex", "tier", "dependsOn"])
+        return response(service.submit_job(data["image"], data["command"],
+                                           data["gpuIndex"], data["tier"],
+                                           data["dependsOn"]), 201)
+
+    @app.get("/admin/jobs/<job_id>")
+    def job_status(job_id):
+        return response(service.job_status(job_id))
+
+    @app.post("/devices/<device_id>/jobs/claim")
+    def claim_job(device_id):
+        return response(service.claim_job(device_id, bearer()))
+
+    @app.post("/devices/<device_id>/jobs/<job_id>/report")
+    def report_job(device_id, job_id):
+        data = body(["stdout", "stderr", "exitCode", "gpuCheck"])
+        return response(service.report_job(device_id, bearer(), job_id,
+                                           data["stdout"], data["stderr"],
+                                           data["exitCode"], data["gpuCheck"]))
+
     @app.post("/admin/devices/<device_id>/approve")
     def approve(device_id):
         return response(service.review(device_id, True))

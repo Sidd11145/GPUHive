@@ -41,11 +41,11 @@ bash install.sh
 To register, supply the owner's deployed registration API URL:
 
 ~~~powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -ApiUrl https://europe-west1-YOUR_PROJECT.cloudfunctions.net/registration_api
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -ApiUrl https://europe-west1-distributed-gpu-91d71.cloudfunctions.net/registration_api
 ~~~
 
 ~~~sh
-bash install.sh --api-url https://europe-west1-YOUR_PROJECT.cloudfunctions.net/registration_api
+bash install.sh --api-url https://europe-west1-distributed-gpu-91d71.cloudfunctions.net/registration_api
 ~~~
 
 The wizard detects the hardware, asks whether to join, collects name/email/availability/location, sends the 6-digit code email immediately, accepts the typed code, submits the pending device and waits for your approval. It does not heartbeat while waiting. The owner can already inspect the submitted details and GPUs in the admin view.
@@ -57,9 +57,9 @@ The scripts install the agent in .venv-agent and expose system Python packages f
 The Python package also exposes these commands:
 
 ~~~sh
-python -m gridgpu join --api-url https://europe-west1-YOUR_PROJECT.cloudfunctions.net/registration_api
+python -m gridgpu join --api-url https://europe-west1-distributed-gpu-91d71.cloudfunctions.net/registration_api
 python -m gridgpu inspect
-python -m gridgpu request --api-url https://europe-west1-YOUR_PROJECT.cloudfunctions.net/registration_api --email participant@example.com --name "Jordan Doe"
+python -m gridgpu request --api-url https://europe-west1-distributed-gpu-91d71.cloudfunctions.net/registration_api --email participant@example.com --name "Jordan Doe"
 python -m gridgpu register
 python -m gridgpu status
 python -m gridgpu run
@@ -79,6 +79,28 @@ Provisional advisory tiers per GPU: A = 4–<8 GiB, B = 8–<12 GiB, C = 12+ GiB
 
 ## Configure the backend
 
+### Link the Firebase project (first step on a new laptop)
+
+`.firebaserc` pins the Firebase project this repo deploys to:
+
+~~~json
+{"projects": {"default": "distributed-gpu-91d71"}}
+~~~
+
+If you clone onto a new machine, the project is already set — just authenticate the Firebase CLI:
+
+~~~sh
+npm install -g firebase-tools   # once per machine
+firebase login                  # opens a browser; use the Google account that owns the project
+firebase use distributed-gpu-91d71
+~~~
+
+To point this checkout at a *different* project, run `firebase use --add` and pick it, or edit `.firebaserc`.
+
+**The project ID is not a secret.** It appears in every function URL and can safely be baked into installers. Security does not come from hiding it: `firestore.rules` denies all direct client access (`allow read, write: if false`), so only the backend's managed identity can touch Firestore. Every write goes through the API and requires a credential you issue only after approving the device from `/admin`. A stranger who installs with your project's URL can at most *ask* to register — they get nothing until you approve. The only true secrets are the three Secret Manager values below, and they never leave the server.
+
+### SMTP and secrets
+
 functions/main.py exposes registration_api in europe-west1. Backend dependencies are in functions/requirements.txt; contributor PCs do not install the Firebase SDK. The function uses its managed service identity with Firestore data access and access to its three bound secrets.
 
 Copy functions/.env.example to functions/.env. Configure an SMTP provider and one permitted generic sender address using SMTP_HOST, SMTP_PORT (587 or 465), SMTP_USER and SMTP_FROM. That address sends every participant's token email; the participant's entered email is the recipient. The sender is configured once for the application. TLS is used for mail delivery.
@@ -86,14 +108,20 @@ Copy functions/.env.example to functions/.env. Configure an SMTP provider and on
 Create three distinct Secret Manager values through Firebase's interactive prompts:
 
 ~~~sh
-firebase functions:secrets:set GRIDGPU_ADMIN_SECRET --project YOUR_PROJECT
-firebase functions:secrets:set GRIDGPU_DEVICE_ISSUER_SECRET --project YOUR_PROJECT
-firebase functions:secrets:set GRIDGPU_SMTP_PASSWORD --project YOUR_PROJECT
+firebase functions:secrets:set GRIDGPU_ADMIN_SECRET --project distributed-gpu-91d71
+firebase functions:secrets:set GRIDGPU_DEVICE_ISSUER_SECRET --project distributed-gpu-91d71
+firebase functions:secrets:set GRIDGPU_SMTP_PASSWORD --project distributed-gpu-91d71
 ~~~
 
 Admin and issuer secrets must be random values of at least 32 characters. Keep the issuer secret stable across deployments; it reconstructs approved credentials from per-device salts while only credential hashes are stored in Firestore. The SMTP secret is the mail provider's credential. Do not commit secrets or pass them in command arguments.
 
 Default approval polling is 30 seconds with client jitter. Approved devices heartbeat approximately every five minutes with jitter; offline status follows 15 minutes without a valid heartbeat. Those intervals and the advisory tier thresholds are configurable in functions/.env. Match installer tier thresholds if you change the backend's advisory thresholds.
+
+Job execution settings also live in functions/.env:
+
+- `JOB_LEASE_SECONDS` (default 1800) — a claimed job must finish within this window or the backend reclaims and retries it.
+- `JOB_MAX_ATTEMPTS` (default 3) — after this many reclaimed attempts a job is marked failed (exit 124) and its dependents fail too.
+- `ALLOWED_IMAGES` — comma-separated Docker image allow-list, e.g. `nvidia/cuda:12.4.1-runtime-ubuntu22.04,python:3.11-slim`. **Set this before distributing installers.** An empty value means *allow any image*, which lets an approved submitter run arbitrary containers on donor machines. Empty is acceptable only for local testing.
 
 Prepare the function environment in your chosen backend deployment environment:
 
@@ -105,7 +133,7 @@ functions/venv/bin/python -m pip install -r functions/requirements.txt
 On Windows, use functions\venv\Scripts\python.exe for the second command. Enable Firestore and a supported billing plan for Cloud Functions. Deployment is separate and has not been run:
 
 ~~~sh
-firebase deploy --project YOUR_PROJECT --only functions:registration,firestore:rules
+firebase deploy --project distributed-gpu-91d71 --only functions:registration,firestore:rules,firestore:indexes
 ~~~
 
 The supplied Firestore rules deny every client read/write. Only the backend's managed IAM identity accesses Firestore. Review these rules before using a project that also hosts other applications.
