@@ -33,6 +33,34 @@ def private_json(path, data):
             os.unlink(temp)
 
 
+def validate_api_url(api_url, allow_local_http=False):
+    parsed = urlsplit(api_url)
+    local = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    if (not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or (parsed.scheme != "https" and not (allow_local_http and parsed.scheme == "http" and local))):
+        raise RegistrationError("Use HTTPS for the backend; local HTTP requires --allow-local-http")
+    parsed.port
+    return api_url.rstrip("/")
+
+
+def call_backend(session, api_url, path, method="POST", data=None, credential=None):
+    if not api_url:
+        raise RegistrationError("Provide the registration backend URL")
+    headers = {"Authorization": "Bearer " + credential} if credential else {}
+    try:
+        response = session.request(method, api_url + path, json=data, headers=headers,
+                                   timeout=30, allow_redirects=False)
+    except requests.RequestException:
+        raise RegistrationError("Cannot reach the registration backend") from None
+    try:
+        value = response.json()
+    except ValueError:
+        raise RegistrationError("Backend returned an invalid response", response.status_code) from None
+    if not 200 <= response.status_code < 300:
+        raise RegistrationError(value.get("error", "Backend request failed"), response.status_code)
+    return value
+
+
 class DeviceClient:
     def __init__(self, state_dir, api_url=None, allow_local_http=False, session=None):
         self.state_dir = Path(state_dir)
@@ -43,13 +71,7 @@ class DeviceClient:
         previous_url = self.state.get("apiUrl")
         api_url = api_url or previous_url
         if api_url:
-            parsed = urlsplit(api_url)
-            local = parsed.hostname in ("127.0.0.1", "localhost", "::1")
-            if (not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment
-                    or (parsed.scheme != "https" and not (allow_local_http and parsed.scheme == "http" and local))):
-                raise RegistrationError("Use HTTPS for the backend; local HTTP requires --allow-local-http")
-            parsed.port
-            api_url = api_url.rstrip("/")
+            api_url = validate_api_url(api_url, allow_local_http)
             if (self.state.get("credential") or self.state.get("registrationStatus")) and previous_url != api_url:
                 raise RegistrationError("A registered device cannot change its backend URL")
             self.state["apiUrl"] = api_url
@@ -61,21 +83,7 @@ class DeviceClient:
         private_json(self.path, self.state)
 
     def call(self, path, method="POST", data=None, credential=None):
-        if not self.state.get("apiUrl"):
-            raise RegistrationError("Provide the registration backend URL")
-        headers = {"Authorization": "Bearer " + credential} if credential else {}
-        try:
-            response = self.session.request(method, self.state["apiUrl"] + path, json=data, headers=headers,
-                                            timeout=30, allow_redirects=False)
-        except requests.RequestException:
-            raise RegistrationError("Cannot reach the registration backend") from None
-        try:
-            value = response.json()
-        except ValueError:
-            raise RegistrationError("Backend returned an invalid response", response.status_code) from None
-        if not 200 <= response.status_code < 300:
-            raise RegistrationError(value.get("error", "Backend request failed"), response.status_code)
-        return value
+        return call_backend(self.session, self.state.get("apiUrl"), path, method, data, credential)
 
     def inspect(self):
         hardware = inspect_hardware()
@@ -114,6 +122,25 @@ class DeviceClient:
         self.save()
         return {"deviceId": value["deviceId"], "status": value["status"]}
 
+    def rent(self, name):
+        # The Rent button: join (first time only, no email/approval) and list
+        # this GPU in the Available section.
+        self.enroll(name)
+        return self.set_available(True)
+
+    def set_available(self, available):
+        credential = self.state.get("credential")
+        if not credential:
+            raise RegistrationError("Click Rent first to join with this GPU")
+        value = self.call(f"/devices/{self.state['deviceId']}/availability",
+                          data={"available": bool(available)}, credential=credential)
+        if value.get("available") is not bool(available):
+            raise RegistrationError("Backend returned an invalid availability response")
+        self.state.update(available=bool(available),
+                          heartbeatIntervalSeconds=self._interval(value.get("heartbeatIntervalSeconds"), 10, 3600))
+        self.save()
+        return value
+
     def claim_job(self):
         credential = self.state.get("credential")
         if not credential:
@@ -128,14 +155,18 @@ class DeviceClient:
                                "exitCode": result["exitCode"], "gpuCheck": result["gpuCheck"]},
                          credential=credential)
 
-    def run_pending_job(self):
+    def run_pending_job(self, on_event=None):
         job = self.claim_job()
         if not job:
             return False
+        if on_event:
+            on_event("job_started", job)
         from gridgpu.jobs.runner import run_job
         result = run_job(job["image"], job["command"], job.get("gpuIndex"),
                          inputs=job.get("inputs"))
         self.report_job(job["jobId"], result)
+        if on_event:
+            on_event("job_finished", {**job, "exitCode": result["exitCode"]})
         return True
 
     def register(self, token):
@@ -205,14 +236,16 @@ class DeviceClient:
                 return False
             time.sleep(interval * random.uniform(0.85, 1.15))
 
-    def heartbeat(self):
+    def heartbeat(self, busy=False):
         credential = self.state.get("credential")
         if not credential:
             raise RegistrationError("Device approval and a credential are required before heartbeats")
         return self.call(f"/devices/{self.state['deviceId']}/heartbeat",
-                         data={"telemetry": {"gpus": gpu_inventory(), "busy": False}}, credential=credential)
+                         data={"telemetry": {"gpus": gpu_inventory(), "busy": busy}}, credential=credential)
 
-    def run(self, once=False):
+    def run(self, once=False, stop=None, on_event=None):
+        # stop: optional threading.Event so the GUI can end the loop cleanly.
+        # on_event: optional callback(kind, data) for the GUI's activity log.
         if not self.state.get("credential"):
             if not self.state.get("registrationStatus"):
                 raise RegistrationError("Verify the email token and submit this device first")
@@ -228,21 +261,30 @@ class DeviceClient:
                 failures = 0
                 print(f"Heartbeat accepted at {value['lastSeenAt']}")
                 waiting = value.get("jobsWaiting", 0)
-                if type(waiting) is int and waiting > 0:
+                if type(waiting) is int and waiting > 0 and not (stop and stop.is_set()):
                     try:
-                        if self.run_pending_job():
+                        if self.run_pending_job(on_event):
                             print("Ran a job and reported its result.")
                             # Work is waiting; loop back immediately (no sleep)
                             # to drain the queue as fast as this GPU allows.
                             continue
                     except RegistrationError as error:
                         print(f"Job handling failed: {error}")
+                        if on_event:
+                            on_event("error", str(error))
             except RegistrationError as error:
                 if once or error.status in (401, 403) or not self.state.get("credential"):
                     raise
                 failures += 1
                 interval = min(300, 10 * 2 ** min(failures, 5))
                 print(f"{error}; retrying in approximately {interval} seconds")
-            if once:
+                if on_event:
+                    on_event("error", str(error))
+            if once or (stop and stop.is_set()):
                 return
-            time.sleep(interval * random.uniform(0.85, 1.15))
+            delay = interval * random.uniform(0.85, 1.15)
+            if stop:
+                if stop.wait(delay):
+                    return
+            else:
+                time.sleep(delay)

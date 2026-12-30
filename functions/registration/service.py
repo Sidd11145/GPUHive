@@ -37,6 +37,16 @@ def optional_text(value, name, maximum=300):
     return value.strip()
 
 
+def output_text(value, name, maximum):
+    # Job output is kept byte-for-byte (no strip): trailing newlines matter to
+    # children that consume it as input.
+    if value is None:
+        return ""
+    if not isinstance(value, str) or len(value) > maximum:
+        raise ApiError(400, f"Invalid {name}")
+    return value
+
+
 def validate_hardware(hardware):
     if not isinstance(hardware, dict):
         raise ApiError(400, "Hardware must be an object")
@@ -69,6 +79,10 @@ def validate_hardware(hardware):
 class Settings:
     token_ttl_seconds: int = 900
     heartbeat_interval_seconds: int = 300
+    # While a device is listed as available for rent it polls faster, so a
+    # renter's task starts within about a minute instead of a full heartbeat.
+    # 60s keeps ~10 renting GPUs inside Firestore's free daily write quota.
+    renting_heartbeat_seconds: int = 60
     offline_after_seconds: int = 900
     request_cooldown_seconds: int = 60
     approval_poll_interval_seconds: int = 30
@@ -84,6 +98,8 @@ class Settings:
             raise ValueError("Tier thresholds must increase")
         if self.token_ttl_seconds <= 0 or self.heartbeat_interval_seconds <= 0:
             raise ValueError("Token and heartbeat intervals must be positive")
+        if not 10 <= self.renting_heartbeat_seconds <= self.heartbeat_interval_seconds:
+            raise ValueError("Renting heartbeat must be between 10 seconds and the normal heartbeat")
         if self.offline_after_seconds < self.heartbeat_interval_seconds * 2:
             raise ValueError("Offline timeout must allow at least two heartbeats")
         if not 5 <= self.approval_poll_interval_seconds <= 300:
@@ -226,6 +242,7 @@ class RegistrationService:
                 "hardwareVerification": "self_reported", "speedScore": None,
                 "status": "approved", "registrationNonceHash": nonce_hash,
                 "credentialHash": None, "credentialSalt": salt, "enabled": True,
+                "available": True,
                 "registeredAt": now, "reviewedAt": now, "lastSeenAt": None, "telemetry": {},
             }
             device["credentialHash"] = hash_secret(self._credential(device_id, device))
@@ -235,7 +252,68 @@ class RegistrationService:
         credential = self._credential(device_id, device)
         return {"deviceId": device_id, "status": device["status"],
                 "credential": credential,
-                "heartbeatIntervalSeconds": self.settings.heartbeat_interval_seconds}
+                "heartbeatIntervalSeconds": self._heartbeat_for(device)}
+
+    @staticmethod
+    def _is_available(device):
+        # Devices from the older approval flow have no flag and keep working.
+        return device.get("available", True) is not False
+
+    def _heartbeat_for(self, device):
+        if self._is_available(device):
+            return self.settings.renting_heartbeat_seconds
+        return self.settings.heartbeat_interval_seconds
+
+    def _online(self, device, now):
+        seen = device.get("lastSeenAt")
+        return bool(device.get("status") == "approved" and device.get("enabled") and seen
+                    and (now - seen).total_seconds() < self.settings.offline_after_seconds)
+
+    def _rentable(self, device, now):
+        # Listed only while renting AND heartbeating recently. A closed app drops
+        # off the list within about a minute, not the 15-minute offline window.
+        seen = device.get("lastSeenAt")
+        window = self.settings.renting_heartbeat_seconds * 4
+        return bool(self._online(device, now) and self._is_available(device)
+                    and (now - seen).total_seconds() < window)
+
+    def set_available(self, device_id, credential, available):
+        # The donor's Rent / Stop renting switch. Stopping only hides the device
+        # and stops new claims; a job already running finishes normally.
+        device_id = self._id(device_id)
+        credential = text(credential, "device credential", 256)
+        if type(available) is not bool:
+            raise ApiError(400, "available must be true or false")
+        def update(tx):
+            device = self._authenticate_device(tx, device_id, credential)
+            now = self.clock()
+            tx.update("devices", device_id, {"available": available, "lastSeenAt": now})
+            device.update(available=available, lastSeenAt=now)
+            return device
+        device = self.store.transaction(update)
+        return {"deviceId": device_id, "available": available,
+                "heartbeatIntervalSeconds": self._heartbeat_for(device)}
+
+    def available_devices(self):
+        # The public "Available GPUs" list. Only what a renter needs to choose:
+        # never email, credentials, or the raw hardware report.
+        now, result = self.clock(), []
+        busy = {job.get("deviceId") for _, job in self.store.list("jobs", "status", "assigned")}
+        queued = {}
+        for _, job in self.store.list("jobs", "status", "pending"):
+            if job.get("targetDeviceId"):
+                queued[job["targetDeviceId"]] = queued.get(job["targetDeviceId"], 0) + 1
+        for key, doc in self.store.list("devices", "status", "approved"):
+            if not self._rentable(doc, now):
+                continue
+            gpus = [{"name": g.get("name"), "vramTotalMiB": g.get("vramTotalMiB")}
+                    for g in (doc.get("hardware") or {}).get("gpus", [])]
+            result.append({"deviceId": key, "name": doc.get("name", ""),
+                           "location": doc.get("location", ""), "gpus": gpus,
+                           "tier": doc.get("suggestedTier"),
+                           "busy": key in busy, "queuedJobs": queued.get(key, 0),
+                           "lastSeenAt": doc.get("lastSeenAt")})
+        return result
 
     def _credential(self, device_id, device):
         message = json.dumps(["gridgpu-device-v2", device_id, device["registrationNonceHash"],
@@ -289,20 +367,27 @@ class RegistrationService:
         def update(tx):
             device = self._authenticate_device(tx, device_id, credential)
             tx.update("devices", device_id, {"lastSeenAt": now, "telemetry": telemetry})
-            return device.get("suggestedTier")
-        device_tier = self.store.transaction(update)
+            return device
+        device = self.store.transaction(update)
         return {"deviceId": device_id, "lastSeenAt": now.isoformat(),
-                "heartbeatIntervalSeconds": self.settings.heartbeat_interval_seconds,
-                "jobsWaiting": self._waiting_for_tier(device_tier)}
+                "available": self._is_available(device),
+                "heartbeatIntervalSeconds": self._heartbeat_for(device),
+                "jobsWaiting": self._waiting_for(device_id, device)}
 
-    def _waiting_for_tier(self, device_tier):
+    @staticmethod
+    def _claimable(job, device_id, device_tier):
+        target = job.get("targetDeviceId")
+        if target:
+            return target == device_id
+        return not job.get("tier") or job["tier"] == device_tier
+
+    def _waiting_for(self, device_id, device):
         # How many pending jobs this device could claim right now, so an idle
         # donor can claim immediately instead of waiting a full heartbeat cycle.
-        count = 0
-        for _, job in self.store.list("jobs", "status", "pending"):
-            if not job.get("tier") or job["tier"] == device_tier:
-                count += 1
-        return count
+        if not self._is_available(device):
+            return 0
+        return sum(1 for _, job in self.store.list("jobs", "status", "pending")
+                   if self._claimable(job, device_id, device.get("suggestedTier")))
 
     def _authenticate_device(self, tx, device_id, credential):
         device = tx.get("devices", device_id)
@@ -317,8 +402,10 @@ class RegistrationService:
         # Open self-signup: anyone with a valid email gets a submitter account and
         # credential immediately. An `approved` flag is stored so owner-gated
         # signup can be switched on later without a schema change.
-        email = text(email, "email", 254).strip()
-        if not re.fullmatch(r"[^\s@<>]{1,64}@[^\s@<>]+\.[^\s@<>]+", email):
+        # Email is optional so the desktop app can create a renter account
+        # silently the first time someone opens the Available GPUs tab.
+        email = optional_text(email, "email", 254)
+        if email and not re.fullmatch(r"[^\s@<>]{1,64}@[^\s@<>]+\.[^\s@<>]+", email):
             raise ApiError(400, "Enter a valid email address")
         name = text(name, "name", 120).strip()
         user_id, now = str(uuid.uuid4()), self.clock()
@@ -348,15 +435,22 @@ class RegistrationService:
             raise ApiError(403, "User account is not approved")
         return user
 
-    def submit_job_as_user(self, user_id, credential, image, command, gpu_index=None,
-                           tier=None, depends_on=None):
+    def authenticate_user(self, user_id, credential):
         user_id = self._id(user_id)
         credential = text(credential, "user credential", 256)
         self.store.transaction(lambda tx: self._authenticate_user(tx, user_id, credential))
-        return self.submit_job(image, command, gpu_index, tier, depends_on, owner_user_id=user_id)
+        return user_id
+
+    def submit_job_as_user(self, user_id, credential, image, command, gpu_index=None,
+                           tier=None, depends_on=None, device_id=None):
+        user_id = self._id(user_id)
+        credential = text(credential, "user credential", 256)
+        self.store.transaction(lambda tx: self._authenticate_user(tx, user_id, credential))
+        return self.submit_job(image, command, gpu_index, tier, depends_on,
+                               owner_user_id=user_id, device_id=device_id)
 
     def submit_job(self, image, command, gpu_index=None, tier=None, depends_on=None,
-                   owner_user_id=None):
+                   owner_user_id=None, device_id=None):
         image = self._allowed_image(image)
         if isinstance(command, str):
             command = [command]
@@ -368,8 +462,16 @@ class RegistrationService:
         if tier is not None and tier not in ("A", "B", "C"):
             raise ApiError(400, "Invalid tier")
         depends_on = self._parents(depends_on)
+        if device_id is not None:
+            device_id = self._id(device_id)
         job_id, now = str(uuid.uuid4()), self.clock()
         def create(tx):
+            if device_id is not None:
+                # Renter picked a GPU from the Available list: it must still be
+                # renting and online, and only that device may claim the job.
+                device = tx.get("devices", device_id)
+                if device is None or not self._rentable(device, now):
+                    raise ApiError(409, "That GPU is no longer available")
             # Parents must already exist. A job references only prior job IDs, so
             # the dependency graph is forward-only and can never contain a cycle.
             inputs, waiting = {}, False
@@ -391,6 +493,7 @@ class RegistrationService:
             tx.set("jobs", job_id, {
                 "image": image, "command": command, "gpuIndex": gpu_index, "tier": tier,
                 "dependsOn": depends_on, "inputs": inputs, "ownerUserId": owner_user_id,
+                "targetDeviceId": device_id,
                 "status": status, "deviceId": None, "createdAt": now, "assignedAt": None,
                 "leaseExpiresAt": None, "attempts": 0,
                 "finishedAt": None, "stdout": None, "stderr": None, "exitCode": None, "gpuCheck": None,
@@ -427,10 +530,12 @@ class RegistrationService:
         self.store.transaction(lambda tx: self._reclaim_stale(tx, self.clock()))
         def claim(tx):
             device = self._authenticate_device(tx, device_id, credential)
+            if not self._is_available(device):
+                return {}
             now = self.clock()
             device_tier = device.get("suggestedTier")
             for key, job in self.store.list("jobs", "status", "pending"):
-                if job.get("tier") and job["tier"] != device_tier:
+                if not self._claimable(job, device_id, device_tier):
                     continue
                 fresh = tx.get("jobs", key)
                 if fresh is None or fresh["status"] != "pending":
@@ -472,8 +577,8 @@ class RegistrationService:
         credential = text(credential, "device credential", 256)
         if type(exit_code) is not int or not -256 <= exit_code <= 256:
             raise ApiError(400, "Invalid exit code")
-        stdout = optional_text(stdout, "stdout", 16384)
-        stderr = optional_text(stderr, "stderr", 16384)
+        stdout = output_text(stdout, "stdout", 16384)
+        stderr = output_text(stderr, "stderr", 16384)
         gpu_check = optional_text(gpu_check, "gpuCheck", 8192)
         now = self.clock()
         def finish(tx):
@@ -572,13 +677,7 @@ class RegistrationService:
         return result
 
     def _online_donor_count(self, now):
-        count = 0
-        for _, doc in self.store.list("devices"):
-            seen = doc.get("lastSeenAt")
-            if (doc.get("status") == "approved" and doc.get("enabled") and seen
-                    and (now - seen).total_seconds() < self.settings.offline_after_seconds):
-                count += 1
-        return count
+        return sum(1 for _, doc in self.store.list("devices") if self._online(doc, now))
 
     def queue_overview(self):
         now = self.clock()

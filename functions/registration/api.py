@@ -20,11 +20,18 @@ def create_app(service, admin_secret):
         return Response(json.dumps(value, default=lambda v: v.isoformat() if isinstance(v, datetime) else str(v)),
                         status=status, content_type="application/json")
 
-    def body(fields):
+    def body(fields, optional=()):
         value = request.get_json()
-        if not isinstance(value, dict) or set(value) != set(fields):
+        if (not isinstance(value, dict) or not set(fields) <= set(value)
+                or set(value) - set(fields) - set(optional)):
             raise ApiError(400, "Request fields must be: " + ", ".join(fields))
         return value
+
+    def user_bearer():
+        parts = bearer().split(":", 1)
+        if len(parts) != 2:
+            raise ApiError(401, "Use Authorization: Bearer <userId>:<credential>")
+        return parts
 
     def bearer():
         header = request.headers.get("Authorization", "")
@@ -90,29 +97,30 @@ def create_app(service, admin_secret):
         data = body(["email", "name"])
         return response(service.enroll_user(data["email"], data["name"]), 201)
 
+    @app.get("/market/devices")
+    def available_devices():
+        # Any signed-in renter can browse; the list never includes emails or secrets.
+        user_id, credential = user_bearer()
+        service.authenticate_user(user_id, credential)
+        return response({"devices": service.available_devices()})
+
     @app.post("/jobs")
     def submit_user_job():
-        parts = bearer().split(":", 1)
-        if len(parts) != 2:
-            raise ApiError(401, "Use Authorization: Bearer <userId>:<credential>")
-        user_id, credential = parts
-        data = body(["image", "command", "gpuIndex", "tier", "dependsOn"])
+        user_id, credential = user_bearer()
+        # deviceId is optional: set it to run on a GPU picked from /market/devices.
+        data = body(["image", "command", "gpuIndex", "tier", "dependsOn"], optional=["deviceId"])
         return response(service.submit_job_as_user(
             user_id, credential, data["image"], data["command"],
-            data["gpuIndex"], data["tier"], data["dependsOn"]), 201)
+            data["gpuIndex"], data["tier"], data["dependsOn"], data.get("deviceId")), 201)
 
     @app.get("/jobs/<job_id>")
     def user_job_status(job_id):
-        parts = bearer().split(":", 1)
-        if len(parts) != 2:
-            raise ApiError(401, "Use Authorization: Bearer <userId>:<credential>")
+        parts = user_bearer()
         return response(service.user_job_status(parts[0], parts[1], job_id))
 
     @app.post("/jobs/<job_id>/cancel")
     def user_cancel_job(job_id):
-        parts = bearer().split(":", 1)
-        if len(parts) != 2:
-            raise ApiError(401, "Use Authorization: Bearer <userId>:<credential>")
+        parts = user_bearer()
         return response(service.user_cancel_job(parts[0], parts[1], job_id))
 
     @app.post("/admin/jobs")
@@ -172,6 +180,11 @@ def create_app(service, admin_secret):
     @app.get("/devices/<device_id>/approval")
     def approval_status(device_id):
         return response(service.approval_status(device_id, bearer()))
+
+    @app.post("/devices/<device_id>/availability")
+    def availability(device_id):
+        data = body(["available"])
+        return response(service.set_available(device_id, bearer(), data["available"]))
 
     @app.post("/devices/<device_id>/heartbeat")
     def heartbeat(device_id):
